@@ -4,7 +4,7 @@ import getFolderSize from "get-folder-size"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { McpHub } from "@/services/mcp/McpHub"
 import type { TelemetryService } from "@/services/telemetry/TelemetryService"
-import { deleteLegacyTask, readApiConversationHistory, readTaskHistory } from "./legacy-state-reader"
+import { deleteLegacyTask, readTaskHistory, readUiMessages } from "./legacy-state-reader"
 import { sdkMessagesToClineMessages } from "./message-translator"
 import type { SdkSessionLifecycle } from "./sdk-session-lifecycle"
 import { SdkTaskHistory, sessionHistoryRecordToHistoryItem } from "./sdk-task-history"
@@ -32,8 +32,8 @@ vi.mock("@/utils/fs", () => ({
 const legacyStateReaderMock = vi.hoisted(() => ({
 	taskHistory: [] as HistoryItem[],
 	taskHistoryByDataDir: new Map<string | undefined, HistoryItem[]>(),
-	apiConversationHistory: [] as unknown[],
-	apiConversationHistoryByDataDir: new Map<string | undefined, unknown[]>(),
+	uiMessages: [] as unknown[],
+	uiMessagesByDataDir: new Map<string | undefined, unknown[]>(),
 }))
 
 vi.mock("@/shared/services/Logger", () => ({
@@ -58,18 +58,11 @@ vi.mock("./legacy-state-reader", () => ({
 		}
 		return filteredHistory.length !== history.length
 	}),
-	readApiConversationHistory: vi.fn(
+	readUiMessages: vi.fn(
 		(_taskId: string, dataDir?: string) =>
-			legacyStateReaderMock.apiConversationHistoryByDataDir.get(dataDir) ?? legacyStateReaderMock.apiConversationHistory,
+			legacyStateReaderMock.uiMessagesByDataDir.get(dataDir) ?? legacyStateReaderMock.uiMessages,
 	),
-}))
-
-vi.mock("./cline-session-factory", () => ({
-	buildSessionConfig: vi.fn(async ({ cwd, workspaceRoot, mode }) => ({
-		cwd,
-		workspaceRoot,
-		mode,
-	})),
+	taskDirPath: vi.fn((taskId: string, dataDir?: string) => `${dataDir ?? "default"}/tasks/${taskId}`),
 }))
 
 vi.mock("get-folder-size", () => ({
@@ -82,8 +75,8 @@ describe("SdkTaskHistory", () => {
 	beforeEach(() => {
 		legacyStateReaderMock.taskHistory = []
 		legacyStateReaderMock.taskHistoryByDataDir.clear()
-		legacyStateReaderMock.apiConversationHistory = []
-		legacyStateReaderMock.apiConversationHistoryByDataDir.clear()
+		legacyStateReaderMock.uiMessages = []
+		legacyStateReaderMock.uiMessagesByDataDir.clear()
 		vi.clearAllMocks()
 		vi.mocked(getFolderSize.loose).mockReset()
 	})
@@ -393,57 +386,45 @@ describe("SdkTaskHistory", () => {
 		expect(result.some((item) => item.id === "legacy-task")).toBe(false)
 	})
 
-	it("emits telemetry when migrating a legacy task to an SDK session", async () => {
-		vi.spyOn(Date, "now").mockReturnValue(123_456)
+	it("deletes legacy task records when deleting all history", async () => {
 		legacyStateReaderMock.taskHistory = [
-			makeHistoryItem("legacy-task", {
-				task: "legacy prompt",
-				isFavorited: true,
-				tokensIn: 10,
-				tokensOut: 20,
-				totalCost: 0.03,
-				cwdOnTaskInitialization: "/legacy/repo",
-			}),
+			makeHistoryItem("legacy-task", { task: "legacy prompt" }),
+			makeHistoryItem("favorite-legacy-task", { task: "favorite legacy prompt", isFavorited: true }),
 		]
-		legacyStateReaderMock.apiConversationHistory = [
-			{ role: "user", content: "legacy prompt" },
-			{ role: "assistant", content: "legacy answer" },
-		]
+		const { history, deleteSession } = makeHistory([makeSessionRecord("sdk-task")])
+
+		const deletedCount = await history.deleteAllTaskHistory({ preserveFavorites: true })
+
+		expect(deletedCount).toBe(2)
+		expect(deleteSession).toHaveBeenCalledWith("sdk-task")
+		expect(deleteSession).toHaveBeenCalledWith("legacy-task")
+		expect(deleteLegacyTask).toHaveBeenCalledWith("legacy-task", undefined)
+		expect(deleteLegacyTask).not.toHaveBeenCalledWith("favorite-legacy-task", undefined)
+		await expect(history.findHistoryItem("legacy-task")).resolves.toBeUndefined()
+		await expect(history.findHistoryItem("favorite-legacy-task")).resolves.toMatchObject({ id: "favorite-legacy-task" })
+	})
+
+	it("identifies legacy tasks without migrating them", async () => {
+		legacyStateReaderMock.taskHistory = [makeHistoryItem("legacy-task", { task: "legacy prompt" })]
 		const telemetry = makeTelemetry()
 		const { history, startSession } = makeHistory([], telemetry)
 
-		await history.getClineMessages("legacy-task")
+		await expect(history.isLegacyTask("legacy-task")).resolves.toBe(true)
 
-		expect(startSession).toHaveBeenCalledWith(
-			expect.objectContaining({
-				config: expect.objectContaining({
-					sessionId: "legacy-task",
-					cwd: "/legacy/repo",
-				}),
-				initialMessages: expect.arrayContaining([
-					expect.objectContaining({ role: "user" }),
-					expect.objectContaining({ role: "assistant" }),
-				]),
-				sessionMetadata: expect.objectContaining({
-					migratedFromLegacyTask: true,
-					title: "legacy prompt",
-					isFavorited: true,
-				}),
-			}),
-		)
-		expect(telemetry.captureLegacyTaskMigration).toHaveBeenCalledWith(
-			expect.objectContaining({
-				taskId: "legacy-task",
-				outcome: "success",
-				reason: "migrated",
-				legacyApiHistoryLength: 2,
-				convertedMessageCount: 2,
-				hasFavorite: true,
-				hasCost: true,
-				hasTokenUsage: true,
-				hasCwd: true,
-			}),
-		)
+		expect(startSession).not.toHaveBeenCalled()
+		expect(telemetry.captureLegacyTaskMigration).not.toHaveBeenCalled()
+	})
+
+	it("reads legacy task UI messages without migrating", async () => {
+		legacyStateReaderMock.taskHistory = [makeHistoryItem("legacy-task", { task: "legacy prompt" })]
+		legacyStateReaderMock.uiMessages = [{ ts: 1, type: "say", say: "task", text: "legacy prompt" }]
+		const { history, startSession } = makeHistory([])
+
+		const messages = await history.getClineMessages("legacy-task")
+
+		expect(readUiMessages).toHaveBeenCalledWith("legacy-task", undefined)
+		expect(messages).toEqual(legacyStateReaderMock.uiMessages)
+		expect(startSession).not.toHaveBeenCalled()
 	})
 
 	it("emits backlog telemetry when legacy tasks are still pending migration", async () => {
@@ -485,34 +466,18 @@ describe("SdkTaskHistory", () => {
 		expect(result.map((item) => item.sessionId)).toEqual(["cline-dir-task", "extension-storage-task"])
 	})
 
-	it("migrates legacy tasks using API history from VS Code extension storage", async () => {
+	it("identifies legacy tasks from VS Code extension storage without migrating them", async () => {
 		legacyStateReaderMock.taskHistoryByDataDir.set("/legacy/globalStorage", [
 			makeHistoryItem("extension-storage-task", {
 				task: "extension storage prompt",
 				cwdOnTaskInitialization: "/legacy/repo",
 			}),
 		])
-		legacyStateReaderMock.apiConversationHistoryByDataDir.set("/legacy/globalStorage", [
-			{ role: "user", content: "extension storage prompt" },
-			{ role: "assistant", content: "extension storage answer" },
-		])
 		const { history, startSession } = makeHistory([], undefined, "/legacy/globalStorage")
 
-		await history.getClineMessages("extension-storage-task")
+		await expect(history.isLegacyTask("extension-storage-task")).resolves.toBe(true)
 
-		expect(readApiConversationHistory).toHaveBeenCalledWith("extension-storage-task", "/legacy/globalStorage")
-		expect(startSession).toHaveBeenCalledWith(
-			expect.objectContaining({
-				config: expect.objectContaining({
-					sessionId: "extension-storage-task",
-					cwd: "/legacy/repo",
-				}),
-				sessionMetadata: expect.objectContaining({
-					migratedFromLegacyTask: true,
-					title: "extension storage prompt",
-				}),
-			}),
-		)
+		expect(startSession).not.toHaveBeenCalled()
 	})
 
 	it("updates usage for an existing SDK task", async () => {
@@ -615,6 +580,10 @@ function makeHistory(records: SessionHistoryRecord[], telemetry?: TelemetryServi
 		},
 	)
 	const deleteSession = vi.fn(async (sessionId: string) => {
+		const exists = currentRecords.some((record) => record.sessionId === sessionId)
+		if (!exists) {
+			throw new Error(`Session not found: ${sessionId}`)
+		}
 		currentRecords = currentRecords.filter((record) => record.sessionId !== sessionId)
 		return true
 	})

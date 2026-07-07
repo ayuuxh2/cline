@@ -109,9 +109,14 @@ export class SdkTaskControlCoordinator {
 
 			// Load messages before installing the new task proxy so any concurrent
 			// postStateToWebview() caller never sees the new id with empty messages.
+			const isLegacyTask = await this.options.taskHistory.isLegacyTask(taskId)
 			const rawMessages = await this.options.taskHistory.getClineMessages(taskId)
 			const messages = this.options.messages.finalizeMessagesForSave(rawMessages)
-			const cleanedMessages = messages.length > 0 ? this.appendFreshResumeMessage(messages) : []
+			const cleanedMessages = isLegacyTask
+				? this.appendLegacyTaskWarningMessage(messages)
+				: messages.length > 0
+					? this.appendFreshResumeMessage(messages)
+					: []
 
 			const task = createTaskProxy(
 				taskId,
@@ -152,5 +157,17 @@ export class SdkTaskControlCoordinator {
 			text: "",
 		})
 		return cleanedMessages
+	}
+
+	private appendLegacyTaskWarningMessage(messages: ClineMessage[]): ClineMessage[] {
+		return [
+			...messages.filter((m) => m.ask !== "resume_task" && m.ask !== "resume_completed_task"),
+			{
+				ts: Date.now(),
+				type: "say",
+				say: "error",
+				text: "This task is from an incompatible version of Cline. If you wish to continue this task, downgrade your extension version.",
+			},
+		]
 	}
 }
