@@ -14,6 +14,7 @@ import { Tooltip } from "@/components/ui/tooltip"
 import { useExtensionState } from "@/context/ExtensionStateContext"
 import { useDynamicProviderSelection } from "@/hooks/useDynamicProviderSelection"
 import { useProviderConfig } from "@/hooks/useProviderConfig"
+import { modelInfoToProviderModelOverrides } from "@/hooks/useProviderModelSelection"
 import { ModelsServiceClient } from "@/services/grpc-client"
 import { getAsVar, VSC_DESCRIPTION_FOREGROUND } from "@/utils/vscStyles"
 import { ApiKeyField } from "../common/ApiKeyField"
@@ -103,10 +104,10 @@ export const OpenAICompatibleProvider = ({
 			void commitSelection(currentMode, {
 				providerId,
 				modelId,
-				modelInfo: {
+				overrides: modelInfoToProviderModelOverrides({
 					...modelInfo,
 					supportsPromptCache: modelInfo.supportsPromptCache ?? openAiModelInfoSafeDefaults.supportsPromptCache,
-				},
+				}),
 			}).catch((error) => handleProviderConfigWriteError("model selection", error))
 		},
 		[commitSelection, currentMode, handleProviderConfigWriteError, openAiModelInfo],
